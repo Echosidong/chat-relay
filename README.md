@@ -1,4 +1,4 @@
-# chat-relay
+# chat-relay：Ubuntu 微信 / QQ 过长消息分段发送工具
 
 适用于 Ubuntu X11 桌面的静默长消息自动分段接力工具，面向 Linux 微信、QQ 等存在单条消息长度限制的聊天客户端。
 
