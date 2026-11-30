@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""CLI wrapper for chat-relay daemon, service control, and split preview."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+_REPO_SRC = Path(__file__).resolve().parent.parent / "src"
+_DEFAULT_SHARE = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "chat-relay"
+SHARE_DIR = _DEFAULT_SHARE if (_DEFAULT_SHARE / "daemon.py").is_file() else _REPO_SRC
+sys.path.insert(0, str(SHARE_DIR))
+
+from config import DEFAULT_CONFIG_PATH, load_config  # noqa: E402
+from daemon import runtime_paths  # noqa: E402
+from splitter import split_text  # noqa: E402
+
+SERVICE_NAME = "chat-relay.service"
+
+
+def _run_systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["systemctl", "--user", *args],
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cmd = [sys.executable, str(SHARE_DIR / "daemon.py"), *args.daemon_args]
+    os.execv(sys.executable, cmd)
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_config(create_if_missing=False)
+    active_res = _run_systemctl("is-active", SERVICE_NAME, check=False)
+    svc_state = active_res.stdout.strip() or active_res.stderr.strip() or "unknown"
+    _, status_path = runtime_paths(args.instance_name)
+
+    print(f"service: {svc_state} ({SERVICE_NAME})")
+    print(f"config:  {cfg.config_path} ({'exists' if cfg.config_path.exists() else 'defaults'})")
+    print("profiles:")
+    for p in cfg.apps:
+        print(
+            f"  - {p.name}: wm_classes={list(p.wm_classes)}, "
+            f"max_chars={p.max_chars}, max_bytes={p.max_bytes}"
+        )
+
+    if status_path.exists():
+        try:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+            print(f"runtime ({status_path}):")
+            print(f"  pid={data.get('pid')}, active_app={data.get('active_app')}, state={data.get('state')}")
+        except Exception as exc:
+            print(f"runtime ({status_path}): unreadable ({exc})")
+    else:
+        print(f"runtime: no status file at {status_path}")
+    return 0
+
+
+def cmd_svc(action: str) -> int:
+    res = subprocess.run(["systemctl", "--user", action, SERVICE_NAME], check=False)
+    return res.returncode
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    cmd = ["journalctl", "--user", "-u", SERVICE_NAME, "-n", str(args.lines), "--no-pager"]
+    if args.follow:
+        cmd.append("-f")
+    return subprocess.run(cmd, check=False).returncode
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    cfg = load_config(create_if_missing=True)
+    print(f"# {cfg.config_path}")
+    print(cfg.config_path.read_text(encoding="utf-8"), end="")
+    return 0
+
+
+def cmd_test_split(args: argparse.Namespace) -> int:
+    cfg = load_config(create_if_missing=False)
+    profile = next((p for p in cfg.apps if p.name == args.app), None)
+    max_chars = args.max_chars if args.max_chars is not None else (profile.max_chars if profile else 1800)
+    max_bytes = args.max_bytes if args.max_bytes is not None else (profile.max_bytes if profile else 4000)
+
+    if args.input is None:
+        text = sys.stdin.read()
+    elif Path(args.input).is_file():
+        text = Path(args.input).read_text(encoding="utf-8")
+    else:
+        text = args.input
+
+    chunks = split_text(text, max_chars=max_chars, max_bytes=max_bytes)
+    print(f"limits: max_chars={max_chars}, max_bytes={max_bytes} -> {len(chunks)} chunk(s)")
+    for i, chunk in enumerate(chunks, 1):
+        b = len(chunk.encode("utf-8"))
+        print(f"--- chunk {i}/{len(chunks)} (chars={len(chunk)}, bytes={b}) ---")
+        print(chunk)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="chat-relay", description="Manage and test chat-relay")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_run = sub.add_parser("run", help="Run daemon in foreground")
+    p_run.add_argument("daemon_args", nargs=argparse.REMAINDER)
+
+    p_status = sub.add_parser("status", help="Show service, profiles, and runtime state")
+    p_status.add_argument("--instance-name", default="default")
+
+    sub.add_parser("start", help="Start systemd user service")
+    sub.add_parser("stop", help="Stop systemd user service")
+    sub.add_parser("restart", help="Restart systemd user service")
+
+    p_logs = sub.add_parser("logs", help="View journald logs")
+    p_logs.add_argument("-n", "--lines", type=int, default=50)
+    p_logs.add_argument("-f", "--follow", action="store_true")
+
+    sub.add_parser("config", help="Initialize and display config.json")
+
+    p_split = sub.add_parser("test-split", help="Preview text splitting locally")
+    p_split.add_argument("--app", default="wechat", help="App profile name (wechat or qq)")
+    p_split.add_argument("--max-chars", type=int, default=None)
+    p_split.add_argument("--max-bytes", type=int, default=None)
+    p_split.add_argument("input", nargs="?", default=None, help="Text or file path (reads stdin if omitted)")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "run":
+        return cmd_run(args)
+    if args.cmd == "status":
+        return cmd_status(args)
+    if args.cmd in {"start", "stop", "restart"}:
+        return cmd_svc(args.cmd)
+    if args.cmd == "logs":
+        return cmd_logs(args)
+    if args.cmd == "config":
+        return cmd_config(args)
+    if args.cmd == "test-split":
+        return cmd_test_split(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

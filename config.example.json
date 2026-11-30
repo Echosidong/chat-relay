@@ -1,0 +1,26 @@
+{
+  "apps": {
+    "wechat": {
+      "wm_classes": [
+        "wechat",
+        "weixin"
+      ],
+      "max_chars": 1800,
+      "max_bytes": 4000
+    },
+    "qq": {
+      "wm_classes": [
+        "qq",
+        "linuxqq"
+      ],
+      "max_chars": 2500,
+      "max_bytes": 7500
+    }
+  },
+  "send_key": "enter",
+  "relay_delay_ms": 150,
+  "queue_timeout_sec": 180,
+  "restore_clipboard": true,
+  "notify": true,
+  "manual_split_hotkey": "ctrl+shift+return"
+}

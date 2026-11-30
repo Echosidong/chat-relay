@@ -1,0 +1,13 @@
+[Unit]
+Description=Silent X11 Long-Message Relay Daemon for QQ/WeChat
+PartOf=graphical-session.target
+After=graphical-session.target org.gnome.Shell@x11.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/share/chat-relay/daemon.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
