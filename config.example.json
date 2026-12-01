@@ -5,6 +5,11 @@
         "wechat",
         "weixin"
       ],
+      "process_names": [
+        "weixin.exe",
+        "wechat.exe"
+      ],
+      "window_classes": [],
       "max_chars": 1800,
       "max_bytes": 4000
     },
@@ -13,6 +18,11 @@
         "qq",
         "linuxqq"
       ],
+      "process_names": [
+        "qq.exe",
+        "tim.exe"
+      ],
+      "window_classes": [],
       "max_chars": 2500,
       "max_bytes": 7500
     }

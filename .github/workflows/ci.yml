@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  linux-test:
+    name: Linux X11 Unit & Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux X11 & GTK3 test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-gtk-3.0 libx11-6 libxi6 libxtst6 xvfb openbox xdotool
+
+      - name: Run full Linux test suite
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+
+  windows-test-and-build:
+    name: Windows 11 Tests & Standalone EXE Build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Windows unit & Win32 smoke tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify Windows CLI split preview
+        shell: pwsh
+        run: |
+          "第一段测试文本。`n`n第二段测试文本。" | python src\win_daemon.py --test-split wechat
+
+      - name: Build standalone Windows EXE with PyInstaller
+        run: |
+          python -m pip install --upgrade pip pyinstaller
+          pyinstaller --clean --noconfirm windows/chat-relay.spec
+
+      - name: Verify built EXE exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\chat-relay.exe")) { throw "dist\chat-relay.exe not found" }
+          Get-Item "dist\chat-relay.exe" | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chat-relay-windows-exe
+          path: dist/chat-relay.exe

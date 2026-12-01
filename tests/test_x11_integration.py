@@ -18,8 +18,13 @@ TESTS_DIR = Path(__file__).resolve().parent
 SHARE_DIR = TESTS_DIR.parent / "src"
 sys.path.insert(0, str(SHARE_DIR))
 
-from daemon import runtime_paths  # noqa: E402
-from x11_backend import ControlMask, LockMask, Mod2Mask, ShiftMask, X11Backend  # noqa: E402
+if sys.platform == "linux":
+    from daemon import runtime_paths  # noqa: E402
+    from x11_backend import ControlMask, LockMask, Mod2Mask, ShiftMask, X11Backend  # noqa: E402
+else:
+    runtime_paths = None  # type: ignore[assignment]
+    ControlMask = LockMask = Mod2Mask = ShiftMask = 0
+    X11Backend = None  # type: ignore[assignment]
 
 
 def _rpc(sock_path: Path, payload: dict) -> dict:
@@ -45,6 +50,7 @@ def _pick_free_display() -> str:
     raise RuntimeError("No free Xvfb display number found")
 
 
+@unittest.skipUnless(sys.platform == "linux", "Linux X11 integration tests only")
 class TestX11Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
