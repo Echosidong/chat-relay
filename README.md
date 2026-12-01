@@ -20,7 +20,7 @@
 | 你的系统 | 下载什么 | 依赖要求 | 默认支持客户端 | 详细说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Windows 10 / 11 (x64)** | 前往 [**Releases 最新版本**](https://github.com/Echosidong/chat-relay/releases/latest) 下载 **`chat-relay-windows-x64.zip`**（推荐）<br>或克隆本仓库运行源码 | 打包版：**无任何依赖，解压双击即用**<br>源码版：Python 3.10+（零 `pip` 三方包） | 微信 4.0（`Weixin.exe`）、微信 3.x（`WeChat.exe`）、QQNT（`QQ.exe`）、TIM（`TIM.exe`） | [Windows 详细指南](windows/README.md) |
-| **Ubuntu / Linux (X11)** | `git clone` 本仓库，或从 [**Releases**](https://github.com/Echosidong/chat-relay/releases/latest) 下载 **`chat-relay-linux-x11.tar.gz`** | Python 3.10+、GTK 3 (`python3-gi`)、X11（暂不支持 Wayland） | Linux 原生微信、Linux QQ (QQNT) | 见下方 Linux 章节 |
+| **Linux (X11)**<br><sub>已实测：Ubuntu 24.04 LTS</sub> | `git clone` 本仓库，或从 [**Releases**](https://github.com/Echosidong/chat-relay/releases/latest) 下载 **`chat-relay-linux-x11.tar.gz`** | Python 3.10+、GTK 3 (`PyGObject`)、X11（暂不支持 Wayland）；其他主流发行版 X11 桌面通用 | Linux 原生微信、Linux QQ (QQNT) | 见下方 Linux 章节 |
 
 ---
 
@@ -65,17 +65,29 @@ python src\win_daemon.py --instance-name test --extra-process notepad.exe:80:180
 
 ---
 
-## 二、Linux (Ubuntu X11) 安装与使用
+## 二、Linux (X11) 安装与使用
 
-### 环境要求
+### 系统兼容性与环境要求
 
-- 显示协议：X11（`echo "$XDG_SESSION_TYPE"` 应输出 `x11`），暂不支持 Wayland。
-- 运行依赖：
-  ```bash
-  sudo apt update
-  sudo apt install -y python3 python3-gi gir1.2-gtk-3.0 libx11-6 libxi6 libxtst6
-  ```
-- 如需运行隔离 X11 集成测试，另装：`sudo apt install -y xvfb openbox xdotool`
+- **已完整实测环境**：**Ubuntu 24.04 LTS (GNOME X11)**（真机与 GitHub Actions CI 均已通过完整集成测试）。
+- **其他 Linux 发行版**：核心代码不绑定 Ubuntu 私有接口，只要满足 **X11 桌面 + Python 3.10+ + GTK 3 (`PyGObject`) + `libX11`/`libXi`/`libXtst`**，Ubuntu 22.04 / Debian 12+ / Linux Mint / Arch / Fedora 等主流发行版的 X11 会话均可使用。
+- **显示协议要求**：仅支持 **X11**（终端运行 `echo "$XDG_SESSION_TYPE"` 应输出 `x11`），暂不支持 Wayland；若 Ubuntu/Fedora 默认进入 Wayland，请在登录界面右下角齿轮切换为 `Xorg` / `X11` 会话。
+- **安装运行依赖**：
+  - **Ubuntu / Debian / Mint**：
+    ```bash
+    sudo apt update
+    sudo apt install -y python3 python3-gi gir1.2-gtk-3.0 libx11-6 libxi6 libxtst6
+    ```
+  - **Arch Linux / Manjaro**：
+    ```bash
+    sudo pacman -S --needed python python-gobject gtk3 libx11 libxi libxtst
+    ```
+  - **Fedora**：
+    ```bash
+    sudo dnf install -y python3 python3-gobject gtk3 libX11 libXi libXtst
+    ```
+- **桌面自启说明**：`install.sh` 通过 `systemd --user` 的 `graphical-session.target` 注册自启动（GNOME / KDE / Xfce 等完整桌面开箱可用）；若使用 i3 / Openbox 等不含 `graphical-session.target` 的轻量窗口管理器，可将 `chat-relay run` 加入对应窗口管理器的启动脚本。
+- **隔离集成测试额外依赖**（可选，以 Ubuntu/Debian 为例）：`sudo apt install -y xvfb openbox xdotool`
 
 ### 安装与卸载
 
