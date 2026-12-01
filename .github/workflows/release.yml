@@ -124,9 +124,12 @@ jobs:
 
           - **Windows 10 / 11 (x64)**：下载 **`chat-relay-windows-x64.zip`**
             - 免安装 Python，解压后直接双击 `chat-relay.exe` 即可在右下角托盘静默运行；
-            - 如需开机自启动，可右键托盘图标勾选「开机自动启动」，或运行包内 `install.ps1`。
+            - 如需固定安装并开机自启，可右键托盘图标勾选「开机自动启动」，或运行包内 `install.ps1`。
           - **Linux (Ubuntu X11)**：下载 **`chat-relay-linux-x11.tar.gz`**（或直接 `git clone`）
             - 解压后执行 `./install.sh` 注册 `systemd --user` 后台服务。
+
+          ## 覆盖升级说明
+          - 重新运行对应平台的 `install.ps1` / `./install.sh` 即可平滑覆盖旧版程序，不会覆盖已有的 `config.json`。
 
           ## 校验文件
           - `SHA256SUMS.txt` 提供两个发行包的 SHA-256 校验值。
@@ -144,5 +147,6 @@ jobs:
               release-assets/chat-relay-linux-x11.tar.gz \
               release-assets/SHA256SUMS.txt \
               --title "chat-relay $TAG" \
+              --generate-notes \
               --notes-file release-notes.md
           fi

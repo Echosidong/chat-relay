@@ -1,5 +1,10 @@
 # chat-relay：微信 / QQ 过长消息自动分段接力工具
 
+[![CI](https://github.com/Echosidong/chat-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/Echosidong/chat-relay/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Echosidong/chat-relay)](https://github.com/Echosidong/chat-relay/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20Linux%20X11-blue)](#该下载哪个版本windows-vs-linux)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 适用于 **Windows 10 / 11** 与 **Ubuntu (Linux X11)** 的轻量静默后台工具，解决微信、QQ 单条消息超长发不出去或被截断的问题。
 
 平时在后台几乎零存在感，仅在焦点位于微信或 QQ 时生效：
@@ -102,6 +107,13 @@ chat-relay logs -n 50             # 查看运行日志
 chat-relay config                 # 查看配置文件路径与内容
 chat-relay test-split --app qq    # 从标准输入预览分段效果
 ```
+
+---
+
+### 如何升级到新版本（自动保留配置）
+
+- **Windows 10 / 11**：下载最新 `chat-relay-windows-x64.zip` 解压，直接重新运行 `install.ps1`（或先从托盘右键退出旧程序再覆盖 `chat-relay.exe`）。脚本会自动停止旧进程并保留 `%APPDATA%\chat-relay\config.json`。
+- **Linux (Ubuntu X11)**：拉取最新代码（或解压最新 `chat-relay-linux-x11.tar.gz`）后重新执行 `./install.sh`，会自动覆盖程序文件、保留 `~/.config/chat-relay/config.json` 并重启用户服务。
 
 ---
 
