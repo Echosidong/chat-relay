@@ -851,11 +851,14 @@ class Win32Backend:
             if not self.user32.SetClipboardData(CF_UNICODETEXT, hglobal):
                 return None
             transferred = True
-            return self.get_clipboard_seq()
         finally:
             if hglobal and not transferred:
                 self.kernel32.GlobalFree(hglobal)
             self.user32.CloseClipboard()
+        # Query sequence number AFTER CloseClipboard(), because Windows synthesizes
+        # compatibility formats (CF_TEXT/CF_OEMTEXT/CF_LOCALE) during CloseClipboard()
+        # and increments GetClipboardSequenceNumber() there.
+        return self.get_clipboard_seq() if transferred else None
 
     # ------------------------------------------------------------------
     # System tray icon, balloon toast & context menu
