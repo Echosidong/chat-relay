@@ -32,10 +32,11 @@ class TestWin32Smoke(unittest.TestCase):
             cls_name = f"ChatRelaySmokeWnd_{os.getpid()}"
             hwnd = win.create_message_window(cls_name, "smoke", win.def_window_proc)
             self.assertTrue(win.is_window(hwnd))
+            orig = win.read_clipboard_snapshot(hwnd)
             try:
                 self.assertTrue(win.add_clipboard_listener(hwnd))
                 sample = "你好 Windows 11 🎉\n第二行测试"
-                seq = win.set_clipboard_text(hwnd, sample, normalize_crlf=True)
+                seq = win.set_clipboard_text(hwnd, sample, normalize_crlf=True, exclude_history=True)
                 self.assertIsNotNone(seq)
 
                 snap = win.read_clipboard_snapshot(hwnd)
@@ -45,12 +46,23 @@ class TestWin32Smoke(unittest.TestCase):
                 self.assertEqual(snap.text, "你好 Windows 11 🎉\r\n第二行测试")
                 self.assertEqual(snap.seq, seq)
 
+                # Oversized clipboard text above max_text_bytes is safely skipped
+                skipped = win.read_clipboard_snapshot(hwnd, max_text_bytes=8)
+                self.assertIsNotNone(skipped)
+                assert skipped is not None
+                self.assertIsNone(skipped.text)
+                self.assertFalse(skipped.has_media)
+
+                win.trim_working_set()
+
                 fg = win.get_foreground_window()
                 if fg:
                     proc, wcls = win.get_window_info(fg)
                     self.assertIsInstance(proc, str)
                     self.assertIsInstance(wcls, str)
             finally:
+                if orig is not None and not orig.has_media and orig.text is not None:
+                    win.set_clipboard_text(hwnd, orig.text, normalize_crlf=False, exclude_history=True)
                 win.remove_clipboard_listener(hwnd)
                 win.destroy_window(hwnd, cls_name)
         finally:

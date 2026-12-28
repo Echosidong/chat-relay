@@ -15,7 +15,22 @@ $RunValueName = "ChatRelay"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
 
-# Stop any existing chat-relay instance cleanly before replacing files
+# Stop any existing chat-relay instance gracefully first (cleans tray icon & _MEI temp dir)
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ChatRelayCloser {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr FindWindowW(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll")]
+    public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+}
+"@ -ErrorAction SilentlyContinue
+$existingHwnd = [ChatRelayCloser]::FindWindowW("ChatRelayHiddenWnd_default", "chat-relay")
+if ($existingHwnd -ne [IntPtr]::Zero) {
+    [void][ChatRelayCloser]::PostMessageW($existingHwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 400
+}
 Get-Process -Name "chat-relay" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like "*win_daemon.py*" } |
@@ -82,6 +97,31 @@ if (-not $NoAutostart) {
     }
     Set-ItemProperty -Path $RunRegPath -Name $RunValueName -Value $AutostartCmd
     Write-Host "已注册当前用户开机自启动: $RunValueName"
+}
+
+# Create Start Menu shortcut so Windows Search can find and launch chat-relay
+try {
+    $StartMenuPrograms = [Environment]::GetFolderPath("Programs")
+    $ShortcutPath = Join-Path $StartMenuPrograms "chat-relay.lnk"
+    $WshShell = New-Object -ComObject WScript.Shell
+    $Shortcut = $WshShell.CreateShortcut($ShortcutPath)
+    if ($SourceExe) {
+        $Shortcut.TargetPath = Join-Path $InstallDir "chat-relay.exe"
+        $Shortcut.Arguments = ""
+    } else {
+        $Shortcut.TargetPath = $Runner
+        $Shortcut.Arguments = "`"$(Join-Path $InstallDir 'win_daemon.py')`""
+    }
+    $Shortcut.WorkingDirectory = $InstallDir
+    $Shortcut.Description = "chat-relay 微信/QQ 过长消息自动分段接力"
+    $InstalledIcon = Join-Path $InstallDir "chat-relay.ico"
+    if (Test-Path $InstalledIcon) {
+        $Shortcut.IconLocation = "$InstalledIcon,0"
+    }
+    $Shortcut.Save()
+    Write-Host "已创建开始菜单快捷方式: $ShortcutPath"
+} catch {
+    Write-Warning "创建开始菜单快捷方式失败: $_"
 }
 
 if (-not $NoStart) {
