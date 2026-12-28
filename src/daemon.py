@@ -202,6 +202,7 @@ class ChatRelayDaemon:
         self._suppress_raw_send_until: float = 0.0
         self._suppress_raw_send_count: int = 0
         self._keymap_refresh_pending: bool = False
+        self._expiry_timer_id: int = 0
 
         self._refresh_keycodes()
 
@@ -443,6 +444,29 @@ class ChatRelayDaemon:
             self._escape_grabbed = False
             self._grabbed_window = None
 
+    def _arm_expiry_timer(self) -> None:
+        self._disarm_expiry_timer()
+        if self.state.is_active:
+            self._expiry_timer_id = GLib.timeout_add_seconds(
+                self.config.queue_timeout_sec + 1,
+                self._on_queue_expiry_timer,
+            )
+
+    def _disarm_expiry_timer(self) -> None:
+        if self._expiry_timer_id:
+            ctx = GLib.MainContext.default()
+            if ctx.find_source_by_id(self._expiry_timer_id) is not None:
+                GLib.source_remove(self._expiry_timer_id)
+            self._expiry_timer_id = 0
+
+    def _on_queue_expiry_timer(self) -> bool:
+        self._expiry_timer_id = 0
+        if self.state.check_expired(time.monotonic()):
+            self._sync_escape_grab()
+            self._write_status()
+            self.notifier.show("长消息接力已超时清空")
+        return False
+
     def _handle_window_destroyed(self, window_id: int) -> None:
         changed = False
         if self._grabbed_window == window_id:
@@ -456,6 +480,7 @@ class ChatRelayDaemon:
         if self._watched_queue_window == window_id:
             self._watched_queue_window = None
         if self.state.is_active and self.state.queue_window_id == window_id:
+            self._disarm_expiry_timer()
             action = self.state.handle_cancel(self._external_clip_gen)
             if action.type == ActionType.CANCELLED and action.restore_clipboard is not None:
                 GLib.timeout_add(
@@ -618,6 +643,7 @@ class ChatRelayDaemon:
             return
 
         self.x11.allow_consume(ev.time)
+        self._arm_expiry_timer()
         self._sync_escape_grab()
         self._write_status()
 
@@ -642,6 +668,7 @@ class ChatRelayDaemon:
             self._handle_window_destroyed(target_win)
             return
         if self.state.is_active and self.state.queue_window_id == target_win:
+            self._disarm_expiry_timer()
             action = self.state.handle_cancel(self._external_clip_gen)
             if action.type == ActionType.CANCELLED and action.restore_clipboard is not None:
                 GLib.timeout_add(
@@ -659,6 +686,7 @@ class ChatRelayDaemon:
             return
 
         self.x11.allow_consume(ev.time)
+        self._disarm_expiry_timer()
         action = self.state.handle_cancel(self._external_clip_gen)
         self._sync_escape_grab()
         self._write_status()
@@ -801,6 +829,7 @@ class ChatRelayDaemon:
             return
 
         assert action.text is not None and action.next_text is not None
+        self._arm_expiry_timer()
         self._sync_escape_grab()
         self._write_status()
 
@@ -908,12 +937,14 @@ class ChatRelayDaemon:
             return
 
         if action.type == ActionType.EXPIRED:
+            self._disarm_expiry_timer()
             self._sync_escape_grab()
             self._write_status()
             self.notifier.show("长消息接力已超时清空")
             return
 
         if action.type == ActionType.COMPLETED:
+            self._disarm_expiry_timer()
             self._sync_escape_grab()
             self._write_status()
             if action.restore_clipboard is not None:
@@ -923,6 +954,7 @@ class ChatRelayDaemon:
 
         if action.type == ActionType.RELAY_NEXT and action.text is not None:
             self._paste_in_flight = True
+            self._arm_expiry_timer()
             target_win = self._active_window
             self._write_status()
             GLib.timeout_add(
@@ -1046,6 +1078,7 @@ class ChatRelayDaemon:
             self.shutdown()
 
     def shutdown(self) -> None:
+        self._disarm_expiry_timer()
         ctx = GLib.MainContext.default()
         for sid in (self._io_watch_id, self._sigint_id, self._sigterm_id):
             if sid and ctx.find_source_by_id(sid) is not None:

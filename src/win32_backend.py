@@ -113,9 +113,7 @@ WS_OVERLAPPED = 0x00000000
 MEDIA_STD_FORMATS = frozenset(
     {
         CF_BITMAP,
-        CF_METAFILEPICT,
         CF_DIB,
-        CF_ENHMETAFILE,
         CF_HDROP,
         CF_DIBV5,
     }
@@ -132,17 +130,38 @@ MEDIA_NAMED_FORMATS = frozenset(
         "image/webp",
         "filegroupdescriptor",
         "filegroupdescriptorw",
-        "preferred dropeffect",
         "shell idlist array",
     }
 )
 
-MEDIA_NAME_PREFIXES = (
-    "image/",
+MEDIA_NAME_PREFIXES = ("image/",)
+
+CHAT_RICH_FORMAT_PREFIXES = (
     "wechat",
     "weixin",
     "qq_",
     "tencent",
+)
+
+# Cap clipboard text reads to 4 MiB UTF-16LE (~2 million chars) so copying huge
+# files/logs elsewhere never balloons RAM or stalls the daemon.
+MAX_CLIPBOARD_TEXT_BYTES = 4 * 1024 * 1024
+MAX_RICH_INSPECT_BYTES = 256 * 1024
+
+_RICH_MEDIA_MARKERS = (
+    "<img",
+    "<image",
+    'type="1"',
+    "type='1'",
+    'filepath="',
+    "filepath='",
+    'file_path="',
+    "file_path='",
+    'imgpath="',
+    "imgpath='",
+    "data:image/",
+    'src="file:',
+    "src='file:",
 )
 
 _KEY_NAME_TO_VK: dict[str, int] = {
@@ -199,10 +218,13 @@ def is_media_clipboard_formats(
     std_formats: Iterable[int],
     named_formats: Iterable[str],
 ) -> bool:
-    """Return True if Windows clipboard formats contain images, files, or client rich objects.
+    """Return True if Windows clipboard formats unambiguously carry images or files.
 
-    Note: HTML Format and Rich Text Format are intentionally NOT considered media so
-    copying text from browsers/editors splits normally as plain text.
+    HTML Format, Rich Text Format, metafiles (CF_METAFILEPICT / CF_ENHMETAFILE from
+    Word/WPS), and chat-client rich-edit wrappers (WeChat/QQ pure text copies) are NOT
+    blindly treated as media here so text copied from browsers, editors, Word/WPS,
+    WeChat, or QQ splits cleanly on Ctrl+V. Embedded media inside WeChat/QQ rich
+    formats is checked separately via ``rich_payload_has_media``.
     """
     for fmt in std_formats:
         if fmt in MEDIA_STD_FORMATS:
@@ -212,6 +234,31 @@ def is_media_clipboard_formats(
         if not name:
             continue
         if name in MEDIA_NAMED_FORMATS or name.startswith(MEDIA_NAME_PREFIXES):
+            return True
+    return False
+
+
+def is_chat_rich_format_name(raw_name: str) -> bool:
+    """Return True if a registered clipboard format belongs to WeChat/QQ rich text."""
+    name = raw_name.strip().lower()
+    return bool(name) and name.startswith(CHAT_RICH_FORMAT_PREFIXES)
+
+
+def rich_payload_has_media(raw: bytes) -> bool:
+    """Return True if a WeChat/QQ rich-edit clipboard payload embeds images or files."""
+    if not raw:
+        return False
+    # QQ_Unicode_RichEdit_Format and similar formats are often UTF-16LE XML.
+    sample = raw[:MAX_RICH_INSPECT_BYTES]
+    candidates: list[str] = []
+    if len(sample) >= 2:
+        odd_zeros = sum(1 for i in range(1, min(len(sample), 256), 2) if sample[i] == 0)
+        if odd_zeros >= min(len(sample), 256) // 6:
+            even_len = len(sample) & ~1
+            candidates.append(sample[:even_len].decode("utf-16-le", errors="ignore").lower())
+    candidates.append(sample.decode("utf-8", errors="ignore").lower())
+    for text in candidates:
+        if any(marker in text for marker in _RICH_MEDIA_MARKERS):
             return True
     return False
 
@@ -398,6 +445,15 @@ class Win32Backend:
         self._tray_uid: int = 1
         self._tray_icon_handle: int = 0
         self._owns_tray_icon: bool = False
+        self._cf_can_include_history: int = int(
+            self.user32.RegisterClipboardFormatW("CanIncludeInClipboardHistory")
+        )
+        self._cf_can_upload_cloud: int = int(
+            self.user32.RegisterClipboardFormatW("CanUploadClipboardContent")
+        )
+        self._cf_exclude_monitor: int = int(
+            self.user32.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
+        )
 
     def _bind_symbols(self) -> None:
         u = self.user32
@@ -427,6 +483,12 @@ class Win32Backend:
         k.GlobalUnlock.restype = BOOL
         k.GlobalFree.argtypes = [HGLOBAL]
         k.GlobalFree.restype = HGLOBAL
+        k.GlobalSize.argtypes = [HGLOBAL]
+        k.GlobalSize.restype = ctypes.c_size_t
+        k.GetCurrentProcess.argtypes = []
+        k.GetCurrentProcess.restype = HANDLE
+        k.SetProcessWorkingSetSize.argtypes = [HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+        k.SetProcessWorkingSetSize.restype = BOOL
 
         u.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
         u.RegisterClassExW.restype = ATOM
@@ -488,8 +550,13 @@ class Win32Backend:
 
         u.GetAsyncKeyState.argtypes = [ctypes.c_int]
         u.GetAsyncKeyState.restype = ctypes.c_short
+        u.MapVirtualKeyW.argtypes = [UINT, UINT]
+        u.MapVirtualKeyW.restype = UINT
         u.SendInput.argtypes = [UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         u.SendInput.restype = UINT
+
+        u.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+        u.RegisterClipboardFormatW.restype = UINT
 
         u.AddClipboardFormatListener.argtypes = [HWND]
         u.AddClipboardFormatListener.restype = BOOL
@@ -709,13 +776,13 @@ class Win32Backend:
 
     def query_modifiers(self) -> int:
         mods = 0
-        if self.is_vk_down(VK_SHIFT):
+        if self.is_any_vk_down((VK_SHIFT, VK_LSHIFT, VK_RSHIFT)):
             mods |= MOD_SHIFT
-        if self.is_vk_down(VK_CONTROL):
+        if self.is_any_vk_down((VK_CONTROL, VK_LCONTROL, VK_RCONTROL)):
             mods |= MOD_CTRL
-        if self.is_vk_down(VK_MENU):
+        if self.is_any_vk_down((VK_MENU, VK_LMENU, VK_RMENU)):
             mods |= MOD_ALT
-        if self.is_vk_down(VK_LWIN) or self.is_vk_down(VK_RWIN):
+        if self.is_any_vk_down((VK_LWIN, VK_RWIN)):
             mods |= MOD_WIN
         return mods
 
@@ -724,13 +791,13 @@ class Win32Backend:
         events: list[tuple[int, int]] = []
         pressed_mods: list[int] = []
 
-        if (mods_mask & MOD_CTRL) and not self.is_any_vk_down((VK_LCONTROL, VK_RCONTROL)):
+        if (mods_mask & MOD_CTRL) and not self.is_any_vk_down((VK_CONTROL, VK_LCONTROL, VK_RCONTROL)):
             events.append((VK_LCONTROL, 0))
             pressed_mods.append(VK_LCONTROL)
-        if (mods_mask & MOD_SHIFT) and not self.is_any_vk_down((VK_LSHIFT, VK_RSHIFT)):
+        if (mods_mask & MOD_SHIFT) and not self.is_any_vk_down((VK_SHIFT, VK_LSHIFT, VK_RSHIFT)):
             events.append((VK_LSHIFT, 0))
             pressed_mods.append(VK_LSHIFT)
-        if (mods_mask & MOD_ALT) and not self.is_any_vk_down((VK_LMENU, VK_RMENU)):
+        if (mods_mask & MOD_ALT) and not self.is_any_vk_down((VK_MENU, VK_LMENU, VK_RMENU)):
             events.append((VK_LMENU, 0))
             pressed_mods.append(VK_LMENU)
 
@@ -742,10 +809,11 @@ class Win32Backend:
 
         arr = (INPUT * len(events))()
         for idx, (ev_vk, flags) in enumerate(events):
+            scan = int(self.user32.MapVirtualKeyW(ev_vk, 0)) & 0xFFFF
             arr[idx].type = INPUT_KEYBOARD
             arr[idx].u.ki = KEYBDINPUT(
                 wVk=ev_vk,
-                wScan=0,
+                wScan=scan,
                 dwFlags=flags,
                 time=0,
                 dwExtraInfo=CHAT_RELAY_EXTRA_INFO,
@@ -753,6 +821,16 @@ class Win32Backend:
 
         sent = self.user32.SendInput(len(events), arr, ctypes.sizeof(INPUT))
         return int(sent) == len(events)
+
+    def trim_working_set(self) -> None:
+        """Hint Windows to reclaim freed pages after large relay buffers are released."""
+        try:
+            proc = self.kernel32.GetCurrentProcess()
+            if proc:
+                max_size_t = ctypes.c_size_t(-1).value
+                self.kernel32.SetProcessWorkingSetSize(proc, max_size_t, max_size_t)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Clipboard listener & thread-safe read/write
@@ -776,14 +854,21 @@ class Win32Backend:
                 time.sleep(delay_sec)
         return False
 
-    def read_clipboard_snapshot(self, hwnd: int, *, retries: int = 6) -> ClipboardSnapshot | None:
-        """Inspect clipboard formats and read CF_UNICODETEXT if non-media."""
+    def read_clipboard_snapshot(
+        self,
+        hwnd: int,
+        *,
+        retries: int = 12,
+        max_text_bytes: int = MAX_CLIPBOARD_TEXT_BYTES,
+    ) -> ClipboardSnapshot | None:
+        """Inspect clipboard formats and read CF_UNICODETEXT safely with size bounds."""
         if not self._open_clipboard_retry(hwnd, retries=retries, delay_sec=0.008 if retries > 1 else 0.0):
             return None
         try:
             seq = self.get_clipboard_seq()
             std_formats: list[int] = []
             named_formats: list[str] = []
+            chat_rich_fmt_ids: list[int] = []
             fmt = 0
             name_buf = ctypes.create_unicode_buffer(128)
             while True:
@@ -794,7 +879,10 @@ class Win32Backend:
                 if fmt >= 0xC000:
                     nlen = self.user32.GetClipboardFormatNameW(fmt, name_buf, 128)
                     if nlen > 0:
-                        named_formats.append(name_buf.value[:nlen])
+                        fname = name_buf.value[:nlen]
+                        named_formats.append(fname)
+                        if is_chat_rich_format_name(fname):
+                            chat_rich_fmt_ids.append(fmt)
 
             if is_media_clipboard_formats(std_formats, named_formats):
                 return ClipboardSnapshot(text=None, has_media=True, seq=seq)
@@ -802,15 +890,45 @@ class Win32Backend:
             if not self.user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
                 return ClipboardSnapshot(text=None, has_media=False, seq=seq)
 
+            # For WeChat/QQ rich-edit clipboard entries that also provide CF_UNICODETEXT,
+            # only treat as media if the rich payload actually embeds images/attachments.
+            for rich_fmt in chat_rich_fmt_ids:
+                hrich = self.user32.GetClipboardData(rich_fmt)
+                if not hrich:
+                    continue
+                rich_size = int(self.kernel32.GlobalSize(hrich))
+                if rich_size <= 0:
+                    continue
+                read_len = min(rich_size, MAX_RICH_INSPECT_BYTES)
+                rptr = self.kernel32.GlobalLock(hrich)
+                if not rptr:
+                    continue
+                try:
+                    raw = ctypes.string_at(rptr, read_len)
+                finally:
+                    self.kernel32.GlobalUnlock(hrich)
+                if rich_payload_has_media(raw):
+                    return ClipboardSnapshot(text=None, has_media=True, seq=seq)
+
             hdata = self.user32.GetClipboardData(CF_UNICODETEXT)
             if not hdata:
+                return ClipboardSnapshot(text=None, has_media=False, seq=seq)
+
+            byte_size = int(self.kernel32.GlobalSize(hdata))
+            if byte_size <= 0:
+                return ClipboardSnapshot(text=None, has_media=False, seq=seq)
+            if max_text_bytes > 0 and byte_size > max_text_bytes:
+                # Refuse to ingest multi-megabyte clipboard payloads into memory.
                 return ClipboardSnapshot(text=None, has_media=False, seq=seq)
 
             ptr = self.kernel32.GlobalLock(hdata)
             if not ptr:
                 return ClipboardSnapshot(text=None, has_media=False, seq=seq)
             try:
-                text = ctypes.wstring_at(ptr)
+                max_wchars = byte_size // 2
+                raw_text = ctypes.wstring_at(ptr, max_wchars)
+                nul_idx = raw_text.find("\x00")
+                text = raw_text[:nul_idx] if nul_idx != -1 else raw_text
             finally:
                 self.kernel32.GlobalUnlock(hdata)
 
@@ -818,13 +936,37 @@ class Win32Backend:
         finally:
             self.user32.CloseClipboard()
 
+    def _set_clipboard_dword_flag(self, fmt: int, value: int = 0) -> None:
+        """Attach a 4-byte DWORD metadata format while clipboard is open (best-effort)."""
+        if not fmt:
+            return
+        hmem = int(self.kernel32.GlobalAlloc(GMEM_MOVEABLE, 4) or 0)
+        if not hmem:
+            return
+        transferred = False
+        try:
+            ptr = self.kernel32.GlobalLock(hmem)
+            if not ptr:
+                return
+            try:
+                raw = ctypes.c_uint32(value)
+                ctypes.memmove(ptr, ctypes.byref(raw), 4)
+            finally:
+                self.kernel32.GlobalUnlock(hmem)
+            if self.user32.SetClipboardData(fmt, hmem):
+                transferred = True
+        finally:
+            if not transferred:
+                self.kernel32.GlobalFree(hmem)
+
     def set_clipboard_text(
         self,
         hwnd: int,
         text: str,
         *,
         normalize_crlf: bool = False,
-        retries: int = 8,
+        exclude_history: bool = True,
+        retries: int = 12,
     ) -> int | None:
         """Write UTF-16LE text to Windows clipboard and return new clipboard sequence number."""
         payload = normalize_for_win_clipboard(text) if normalize_crlf else text
@@ -851,6 +993,9 @@ class Win32Backend:
             if not self.user32.SetClipboardData(CF_UNICODETEXT, hglobal):
                 return None
             transferred = True
+            if exclude_history:
+                self._set_clipboard_dword_flag(self._cf_can_include_history, 0)
+                self._set_clipboard_dword_flag(self._cf_can_upload_cloud, 0)
         finally:
             if hglobal and not transferred:
                 self.kernel32.GlobalFree(hglobal)
@@ -937,8 +1082,9 @@ class Win32Backend:
             nid.uID = self._tray_uid
             self.shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
             self._tray_added = False
-        if self._tray_icon_handle and self._owns_tray_icon:
-            self.user32.DestroyIcon(self._tray_icon_handle)
+        if self._tray_icon_handle:
+            if self._owns_tray_icon:
+                self.user32.DestroyIcon(self._tray_icon_handle)
             self._tray_icon_handle = 0
             self._owns_tray_icon = False
 

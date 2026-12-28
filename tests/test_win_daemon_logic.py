@@ -14,7 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from config import load_config  # noqa: E402
 from win32_backend import (  # noqa: E402
     CF_DIB,
+    CF_ENHMETAFILE,
     CF_HDROP,
+    CF_METAFILEPICT,
     CF_UNICODETEXT,
     CHAT_RELAY_EXTRA_INFO,
     ClipboardSnapshot,
@@ -29,14 +31,20 @@ from win32_backend import (  # noqa: E402
     VK_RETURN,
     VK_V,
     VK_X,
+    WM_CLIPBOARDUPDATE,
     WM_KEYDOWN,
     WM_KEYUP,
+    is_chat_rich_format_name,
     is_media_clipboard_formats,
     normalize_for_win_clipboard,
     parse_win_hotkey,
+    rich_payload_has_media,
 )
 from win_daemon import (  # noqa: E402
     CMD_TOGGLE_PAUSE,
+    PASTE_IN_FLIGHT_STALE_SEC,
+    SWALLOW_STALE_SEC,
+    TIMER_ID_QUEUE_EXPIRY,
     WM_APP_CANCEL,
     WM_APP_MANUAL_SPLIT,
     WM_APP_PASTE_INITIAL,
@@ -65,6 +73,8 @@ class FakeWin32Backend:
         self.tooltips: list[str] = []
         self.timers: dict[int, int] = {}
         self.next_hook_calls = 0
+        self.set_clipboard_calls: list[tuple[str, bool]] = []
+        self.trim_calls = 0
 
     def get_foreground_window(self) -> int:
         return self.foreground_hwnd
@@ -84,14 +94,26 @@ class FakeWin32Backend:
     def get_clipboard_seq(self) -> int:
         return self.clip_seq
 
-    def read_clipboard_snapshot(self, hwnd: int, *, retries: int = 6) -> ClipboardSnapshot:
+    def read_clipboard_snapshot(self, hwnd: int, *, retries: int = 12) -> ClipboardSnapshot:
         return ClipboardSnapshot(text=self.clip_text, has_media=self.clip_has_media, seq=self.clip_seq)
 
-    def set_clipboard_text(self, hwnd: int, text: str, *, normalize_crlf: bool = False, retries: int = 8) -> int:
+    def set_clipboard_text(
+        self,
+        hwnd: int,
+        text: str,
+        *,
+        normalize_crlf: bool = False,
+        exclude_history: bool = True,
+        retries: int = 12,
+    ) -> int:
         self.clip_seq += 1
         self.clip_text = normalize_for_win_clipboard(text) if normalize_crlf else text
         self.clip_has_media = False
+        self.set_clipboard_calls.append((self.clip_text, exclude_history))
         return self.clip_seq
+
+    def trim_working_set(self) -> None:
+        self.trim_calls += 1
 
     def external_copy(self, text: str | None, *, has_media: bool = False) -> None:
         self.clip_seq += 1
@@ -131,13 +153,28 @@ class TestWinHelpersAndDaemonLogic(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_win_hotkey("ctrl+unknownkey")
 
-        # HTML Format + Unicode text (copied from browser/editor) is NOT media
+        # HTML Format, RTF, Word/WPS metafiles, and WeChat/QQ rich text wrappers are NOT blindly media
         self.assertFalse(is_media_clipboard_formats([CF_UNICODETEXT], ["HTML Format", "Rich Text Format"]))
-        # Images, files, and WeChat/QQ rich formats ARE media
+        self.assertFalse(is_media_clipboard_formats([CF_UNICODETEXT, CF_METAFILEPICT, CF_ENHMETAFILE], []))
+        self.assertFalse(is_media_clipboard_formats([CF_UNICODETEXT], ["WeChat_RichEdit_Format"]))
+        self.assertFalse(is_media_clipboard_formats([CF_UNICODETEXT], ["QQ_Unicode_RichEdit_Format"]))
+        self.assertFalse(is_media_clipboard_formats([CF_UNICODETEXT], ["Preferred DropEffect"]))
+
+        # Chat rich-edit inspection distinguishes pure text vs embedded images
+        self.assertTrue(is_chat_rich_format_name("QQ_Unicode_RichEdit_Format"))
+        self.assertTrue(is_chat_rich_format_name("WeChat_RichEdit_Format"))
+        self.assertFalse(is_chat_rich_format_name("HTML Format"))
+        qq_pure_text_xml = '<QQRichEditFormat><EditElement type="0"><![CDATA[纯文本长消息]]></EditElement></QQRichEditFormat>'.encode("utf-16-le")
+        qq_mixed_img_xml = '<QQRichEditFormat><EditElement type="1" filepath="C:\\pic.png"/></QQRichEditFormat>'.encode("utf-16-le")
+        self.assertFalse(rich_payload_has_media(qq_pure_text_xml))
+        self.assertTrue(rich_payload_has_media(qq_mixed_img_xml))
+        self.assertTrue(rich_payload_has_media(b'<div class="msg"><img src="file:///C:/a.jpg"/></div>'))
+
+        # True images and file drops ARE media
         self.assertTrue(is_media_clipboard_formats([CF_DIB, CF_UNICODETEXT], []))
         self.assertTrue(is_media_clipboard_formats([CF_HDROP], []))
         self.assertTrue(is_media_clipboard_formats([CF_UNICODETEXT], ["PNG"]))
-        self.assertTrue(is_media_clipboard_formats([CF_UNICODETEXT], ["WeChat_RichEdit_Format"]))
+        self.assertTrue(is_media_clipboard_formats([CF_UNICODETEXT], ["FileGroupDescriptorW"]))
 
         self.assertEqual(normalize_for_win_clipboard("a\nb\r\nc\rd"), "a\r\nb\r\nc\r\nd")
 
@@ -190,9 +227,9 @@ class TestWinHelpersAndDaemonLogic(unittest.TestCase):
                 _, msg, wp, lp = fake.posted.pop(0)
                 daemon._wndproc(daemon.hwnd, msg, wp, lp)
                 progressed = True
-            if fake.timers:
-                tids = list(fake.timers.keys())
-                for tid in tids:
+            one_shot_tids = [tid for tid in list(fake.timers.keys()) if tid != TIMER_ID_QUEUE_EXPIRY]
+            if one_shot_tids:
+                for tid in one_shot_tids:
                     daemon._dispatch_timer(tid)
                 progressed = True
             if not progressed:
@@ -274,20 +311,38 @@ class TestWinHelpersAndDaemonLogic(unittest.TestCase):
             fake.mods = MOD_CTRL
             self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 0)
 
-            # Media clipboard passes through even on WeChat
+            # Media clipboard on WeChat is inspected asynchronously, untouched, and pasted through
             fake.foreground_hwnd = 1001
             fake.external_copy(None, has_media=True)
-            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 0)
+            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 1)
+            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYUP), 1)
+            self._flush_posted_and_timers(daemon, fake)
+            self.assertFalse(daemon.state.is_active)
+            self.assertEqual(fake.sent_combos, [(MOD_CTRL, VK_V)])
+            self.assertEqual(fake.set_clipboard_calls, [])
+
+            # Short text clipboard on WeChat also passes through without touching clipboard
+            fake.sent_combos.clear()
+            fake.external_copy("短消息")
+            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 1)
+            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYUP), 1)
+            self._flush_posted_and_timers(daemon, fake)
+            self.assertFalse(daemon.state.is_active)
+            self.assertEqual(fake.sent_combos, [(MOD_CTRL, VK_V)])
+            self.assertEqual(fake.set_clipboard_calls, [])
 
             # Start relay on oversized text
             fake.external_copy("A" * 35 + "\n\n" + "B" * 35)
             self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 1)
             self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYUP), 1)
             self._flush_posted_and_timers(daemon, fake)
+            self.assertTrue(daemon.state.is_active)
+            self.assertIn(TIMER_ID_QUEUE_EXPIRY, fake.timers)
+            self.assertTrue(all(excl for _, excl in fake.set_clipboard_calls))
 
-            # External copy mid-relay blocks clipboard restoration on Escape
+            # External copy mid-relay updates clip_gen via WM_CLIPBOARDUPDATE without reading text
             fake.external_copy("USER_NEW_COPY")
-            daemon._refresh_clipboard_cache(retries=1, count_external=True)
+            daemon._wndproc(daemon.hwnd, WM_CLIPBOARDUPDATE, 0, 0)
 
             fake.mods = 0
             self.assertEqual(self._fire_hook(daemon, VK_ESCAPE, WM_KEYDOWN), 1)
@@ -295,7 +350,57 @@ class TestWinHelpersAndDaemonLogic(unittest.TestCase):
             self.assertEqual([m for _, m, _, _ in fake.posted], [WM_APP_CANCEL])
             self._flush_posted_and_timers(daemon, fake)
             self.assertFalse(daemon.state.is_active)
+            self.assertNotIn(TIMER_ID_QUEUE_EXPIRY, fake.timers)
             self.assertEqual(fake.clip_text, "USER_NEW_COPY")
+        finally:
+            td.cleanup()
+
+    def test_queue_auto_expiry_timer_and_stale_guard_recovery(self) -> None:
+        daemon, fake, td = self._make_daemon()
+        try:
+            fake.external_copy("A" * 35 + "\n\n" + "B" * 35)
+            fake.mods = MOD_CTRL
+            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 1)
+            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYUP), 1)
+            self._flush_posted_and_timers(daemon, fake)
+            self.assertTrue(daemon.state.is_active)
+            self.assertIn(TIMER_ID_QUEUE_EXPIRY, fake.timers)
+
+            # Simulate queue age exceeding queue_timeout_sec and firing expiry timer
+            daemon.state.queue_updated_at -= (daemon.config.queue_timeout_sec + 5)
+            daemon._dispatch_timer(TIMER_ID_QUEUE_EXPIRY)
+            self.assertFalse(daemon.state.is_active)
+            self.assertIsNone(daemon.state.saved_clipboard)
+            self.assertEqual(len(daemon.state.queue), 0)
+            self.assertGreaterEqual(fake.trim_calls, 1)
+
+            # Simulate missed VK_V keyup and stuck _paste_in_flight recovering automatically
+            fake.external_copy("A" * 35 + "\n\n" + "B" * 35)
+            daemon._v_swallowed_down = True
+            daemon._v_swallowed_at = 0.0
+            daemon._paste_in_flight = True
+            daemon._paste_in_flight_at = 0.0
+            self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 1)
+            self.assertTrue(daemon._v_swallowed_down)
+            self.assertEqual([m for _, m, _, _ in fake.posted], [WM_APP_PASTE_INITIAL])
+
+            # Simulate Win+V focus bounce: foreground briefly leaves target before settling back
+            fake.foreground_hwnd = 2002
+            _, msg, wp, lp = fake.posted.pop(0)
+            daemon._wndproc(daemon.hwnd, msg, wp, lp)
+            self.assertFalse(daemon.state.is_active)
+            self.assertTrue(any(tid != TIMER_ID_QUEUE_EXPIRY for tid in fake.timers))
+
+            fake.foreground_hwnd = 1001
+            self._flush_posted_and_timers(daemon, fake)
+            self.assertTrue(daemon.state.is_active)
+
+            # Simulate stuck _return_is_down recovering automatically so Enter still relays
+            daemon._return_is_down = True
+            daemon._return_down_at = 0.0
+            fake.mods = 0
+            self.assertEqual(self._fire_hook(daemon, VK_RETURN, WM_KEYDOWN), 0)
+            self.assertEqual([m for _, m, _, _ in fake.posted], [WM_APP_SEND_KEY])
         finally:
             td.cleanup()
 
@@ -303,7 +408,7 @@ class TestWinHelpersAndDaemonLogic(unittest.TestCase):
         daemon, fake, td = self._make_daemon()
         try:
             fake.external_copy("PRIOR_CLIP")
-            daemon._refresh_clipboard_cache(retries=1, count_external=False)
+            daemon._sync_external_clip_gen(count_external=False)
             fake.mods = MOD_CTRL | MOD_SHIFT
             self.assertEqual(self._fire_hook(daemon, VK_RETURN, WM_KEYDOWN), 1)
             self.assertEqual(self._fire_hook(daemon, VK_RETURN, WM_KEYUP), 1)
@@ -313,7 +418,7 @@ class TestWinHelpersAndDaemonLogic(unittest.TestCase):
             _, msg, wp, lp = fake.posted.pop(0)
             daemon._wndproc(daemon.hwnd, msg, wp, lp)
             # Timer 1 sends Ctrl+X
-            for tid in list(fake.timers.keys()):
+            for tid in [t for t in list(fake.timers.keys()) if t != TIMER_ID_QUEUE_EXPIRY]:
                 daemon._dispatch_timer(tid)
             self.assertEqual(fake.sent_combos[:2], [(MOD_CTRL, VK_A), (MOD_CTRL, VK_X)])
 
@@ -330,10 +435,11 @@ class TestWinHelpersAndDaemonLogic(unittest.TestCase):
             )
             self.assertEqual(fake.clip_text, p2)
 
-            # Pause toggle clears active queue and passes everything through
+            # Pause toggle clears active queue, disarms expiry timer, and passes everything through
             daemon._handle_menu_command(CMD_TOGGLE_PAUSE)
             self.assertTrue(daemon.paused)
             self.assertFalse(daemon.state.is_active)
+            self.assertNotIn(TIMER_ID_QUEUE_EXPIRY, fake.timers)
             fake.mods = MOD_CTRL
             self.assertEqual(self._fire_hook(daemon, VK_V, WM_KEYDOWN), 0)
         finally:
